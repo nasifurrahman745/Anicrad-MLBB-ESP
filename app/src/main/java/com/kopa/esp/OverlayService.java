@@ -1,0 +1,262 @@
+package com.kopa.esp;
+
+import android.app.Service;
+import android.content.Context;
+import android.content.Intent;
+import android.content.res.ColorStateList;
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.Outline;
+import android.graphics.Paint;
+import android.graphics.PixelFormat;
+import android.graphics.drawable.GradientDrawable;
+import android.net.LocalSocket;
+import android.net.LocalSocketAddress;
+import android.os.IBinder;
+import android.view.Gravity;
+import android.view.MotionEvent;
+import android.view.View;
+import android.view.ViewOutlineProvider;
+import android.view.WindowManager;
+import android.widget.FrameLayout;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.SeekBar;
+import android.widget.Switch;
+import android.widget.TextView;
+
+import java.io.InputStream;
+
+public class OverlayService extends Service {
+    private WindowManager wm;
+    private ESPCanvasView espView;
+    private LinearLayout menuLayout;
+    private FrameLayout floatIconContainer;
+
+    public static boolean showLine = true;
+    public static boolean showBox = true;
+    public static boolean showInfo = true;
+    public static float droneScale = 1.0f;
+
+    private volatile boolean running = true;
+
+    @Override
+    public IBinder onBind(Intent intent) { return null; }
+
+    @Override
+    public void onCreate() {
+        super.onCreate();
+        wm = (WindowManager) getSystemService(WINDOW_SERVICE);
+        setupESPCanvas();
+        setupFloatingMenu();
+        startSocketReader();
+    }
+
+    private void setupESPCanvas() {
+        espView = new ESPCanvasView(this);
+        WindowManager.LayoutParams params = new WindowManager.LayoutParams(
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE |
+                        WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE |
+                        WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                PixelFormat.TRANSLUCENT
+        );
+        wm.addView(espView, params);
+    }
+
+    private void setupFloatingMenu() {
+        // Circular Waguri Floating Icon with Subtle AMOLED Ring
+        floatIconContainer = new FrameLayout(this);
+        floatIconContainer.setPadding(4, 4, 4, 4);
+        GradientDrawable ringBg = new GradientDrawable();
+        ringBg.setShape(GradientDrawable.OVAL);
+        ringBg.setColor(Color.BLACK);
+        ringBg.setStroke(3, Color.parseColor("#333333"));
+        floatIconContainer.setBackground(ringBg);
+
+        ImageView iconImg = new ImageView(this);
+        iconImg.setImageResource(R.drawable.waguri_logo);
+        iconImg.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        iconImg.setClipToOutline(true);
+        iconImg.setOutlineProvider(new ViewOutlineProvider() {
+            @Override
+            public void getOutline(View view, Outline outline) {
+                outline.setOval(0, 0, view.getWidth(), view.getHeight());
+            }
+        });
+        floatIconContainer.addView(iconImg, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+        ));
+
+        WindowManager.LayoutParams iconParams = new WindowManager.LayoutParams(
+                122, 122,
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+                PixelFormat.TRANSLUCENT
+        );
+        iconParams.gravity = Gravity.TOP | Gravity.START;
+        iconParams.x = 40;
+        iconParams.y = 220;
+
+        // Pure AMOLED Black Menu Panel (Zero Watermark)
+        menuLayout = new LinearLayout(this);
+        menuLayout.setOrientation(LinearLayout.VERTICAL);
+        menuLayout.setPadding(36, 30, 36, 30);
+
+        GradientDrawable menuBg = new GradientDrawable();
+        menuBg.setColor(Color.parseColor("#F2000000")); // Deep AMOLED Black
+        menuBg.setCornerRadius(28);
+        menuBg.setStroke(2, Color.parseColor("#242424"));
+        menuLayout.setBackground(menuBg);
+        menuLayout.setVisibility(View.GONE);
+
+        menuLayout.addView(createSwitch("ESP Line", true, v -> showLine = v));
+        menuLayout.addView(createSwitch("ESP Box", true, v -> showBox = v));
+        menuLayout.addView(createSwitch("HP & Name", true, v -> showInfo = v));
+
+        // Hairline Divider
+        View divider = new View(this);
+        divider.setBackgroundColor(Color.parseColor("#1F1F1F"));
+        LinearLayout.LayoutParams divParams = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 2);
+        divParams.topMargin = 18;
+        divParams.bottomMargin = 18;
+        menuLayout.addView(divider, divParams);
+
+        // Drone View Slider
+        TextView droneLabel = new TextView(this);
+        droneLabel.setText("Drone View  1.0x");
+        droneLabel.setTextColor(Color.parseColor("#CCCCCC"));
+        droneLabel.setTextSize(13);
+        droneLabel.setPadding(0, 0, 0, 8);
+        menuLayout.addView(droneLabel);
+
+        SeekBar droneSlider = new SeekBar(this);
+        droneSlider.setMax(15);
+        droneSlider.setProgress(0);
+        droneSlider.setProgressTintList(ColorStateList.valueOf(Color.WHITE));
+        droneSlider.setThumbTintList(ColorStateList.valueOf(Color.WHITE));
+        droneSlider.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar sb, int p, boolean u) {
+                droneScale = 1.0f + (p * 0.1f);
+                droneLabel.setText(String.format("Drone View  %.1fx", droneScale));
+            }
+            @Override public void onStartTrackingTouch(SeekBar sb) {}
+            @Override public void onStopTrackingTouch(SeekBar sb) {}
+        });
+        menuLayout.addView(droneSlider);
+
+        WindowManager.LayoutParams menuParams = new WindowManager.LayoutParams(
+                510, WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+                PixelFormat.TRANSLUCENT
+        );
+        menuParams.gravity = Gravity.TOP | Gravity.START;
+        menuParams.x = 182;
+        menuParams.y = 220;
+
+        floatIconContainer.setOnTouchListener(new View.OnTouchListener() {
+            int initX, initY;
+            float touchX, touchY;
+            boolean moved;
+            @Override
+            public boolean onTouch(View v, MotionEvent e) {
+                switch (e.getAction()) {
+                    case MotionEvent.ACTION_DOWN:
+                        initX = iconParams.x; initY = iconParams.y;
+                        touchX = e.getRawX(); touchY = e.getRawY();
+                        moved = false;
+                        return true;
+                    case MotionEvent.ACTION_MOVE:
+                        int dx = (int)(e.getRawX() - touchX);
+                        int dy = (int)(e.getRawY() - touchY);
+                        if (Math.abs(dx) > 10 || Math.abs(dy) > 10) moved = true;
+                        iconParams.x = initX + dx;
+                        iconParams.y = initY + dy;
+                        wm.updateViewLayout(floatIconContainer, iconParams);
+                        return true;
+                    case MotionEvent.ACTION_UP:
+                        if (!moved) {
+                            menuLayout.setVisibility(
+                                    menuLayout.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE
+                            );
+                        }
+                        return true;
+                }
+                return false;
+            }
+        });
+
+        wm.addView(floatIconContainer, iconParams);
+        wm.addView(menuLayout, menuParams);
+    }
+
+    private Switch createSwitch(String label, boolean def, java.util.function.Consumer<Boolean> cb) {
+        Switch sw = new Switch(this);
+        sw.setText(label);
+        sw.setTextColor(Color.WHITE);
+        sw.setTextSize(14);
+        sw.setChecked(def);
+        sw.setPadding(0, 12, 0, 12);
+        sw.setThumbTintList(ColorStateList.valueOf(Color.WHITE));
+        sw.setTrackTintList(ColorStateList.valueOf(Color.parseColor("#3A3A3A")));
+        sw.setOnCheckedChangeListener((b, checked) -> cb.accept(checked));
+        return sw;
+    }
+
+    private void startSocketReader() {
+        new Thread(() -> {
+            byte[] buf = new byte[1024];
+            while (running) {
+                try (LocalSocket socket = new LocalSocket()) {
+                    socket.connect(new LocalSocketAddress("anicrad_mlbb_esp", LocalSocketAddress.Namespace.ABSTRACT));
+                    InputStream in = socket.getInputStream();
+                    while (running) {
+                        int read = in.read(buf);
+                        if (read <= 0) break;
+                        espView.postInvalidate();
+                    }
+                } catch (Exception ignored) {
+                    try { Thread.sleep(1000); } catch (InterruptedException ignored2) {}
+                }
+            }
+        }).start();
+    }
+
+    @Override
+    public void onDestroy() {
+        running = false;
+        if (espView != null) wm.removeView(espView);
+        if (floatIconContainer != null) wm.removeView(floatIconContainer);
+        if (menuLayout != null) wm.removeView(menuLayout);
+        super.onDestroy();
+    }
+
+    static class ESPCanvasView extends View {
+        Paint linePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        Paint boxPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+
+        public ESPCanvasView(Context ctx) {
+            super(ctx);
+            linePaint.setColor(Color.WHITE);
+            linePaint.setStrokeWidth(2.8f);
+
+            boxPaint.setColor(Color.parseColor("#00E676"));
+            boxPaint.setStyle(Paint.Style.STROKE);
+            boxPaint.setStrokeWidth(2.8f);
+
+            textPaint.setColor(Color.WHITE);
+            textPaint.setTextSize(26f);
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            super.onDraw(canvas);
+        }
+    }
+}
