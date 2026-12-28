@@ -210,7 +210,8 @@ int main() {
         std::ostringstream out;
         if (bm_inst && native_cam) {
             float mat[16] = {0};
-            mem.read_raw(native_cam + 0xdc, mat, sizeof(mat));
+            mem.read_raw(native_cam + 0xd4, mat, sizeof(mat));
+
 
             uint64_t plist = mem.read64(bm_inst + 0x70);
             uint64_t items = plist ? mem.read64(plist + 0x10) : 0;
