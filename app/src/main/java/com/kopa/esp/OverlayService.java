@@ -26,16 +26,20 @@ import android.widget.TextView;
 
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
+import java.io.OutputStream;
 import java.net.Socket;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
 
 public class OverlayService extends Service {
     private WindowManager wm;
     private ESPCanvasView espView;
     private LinearLayout menuLayout;
     private FrameLayout floatIconContainer;
+    private boolean menuAdded = false;
 
     public static volatile boolean showLine = true;
     public static volatile boolean showBox = true;
@@ -43,6 +47,7 @@ public class OverlayService extends Service {
     public static volatile float droneScale = 1.0f;
 
     private volatile boolean running = true;
+    private volatile OutputStream socketOut = null;
 
     static class PlayerData {
         String name;
@@ -77,6 +82,8 @@ public class OverlayService extends Service {
                         WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
                 PixelFormat.TRANSLUCENT
         );
+        // Android 12+ Untrusted Touch ব্লক এড়াতে <= 0.80f রাখা জরুরি
+        params.alpha = 0.79f;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             params.layoutInDisplayCutoutMode =
                     WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
@@ -85,7 +92,6 @@ public class OverlayService extends Service {
     }
 
     private void setupFloatingMenu() {
-        // Circular Waguri Floating Icon
         floatIconContainer = new FrameLayout(this);
         floatIconContainer.setPadding(4, 4, 4, 4);
         GradientDrawable ringBg = new GradientDrawable();
@@ -120,7 +126,6 @@ public class OverlayService extends Service {
         iconParams.x = 40;
         iconParams.y = 220;
 
-        // Pure AMOLED Black Menu Panel
         menuLayout = new LinearLayout(this);
         menuLayout.setOrientation(LinearLayout.VERTICAL);
         menuLayout.setPadding(36, 30, 36, 30);
@@ -131,7 +136,6 @@ public class OverlayService extends Service {
         menuBg.setCornerRadius(28);
         menuBg.setStroke(2, Color.parseColor("#242424"));
         menuLayout.setBackground(menuBg);
-        menuLayout.setVisibility(View.GONE);
 
         menuLayout.addView(createSwitch("ESP Line", true, v -> {
             showLine = v;
@@ -169,7 +173,8 @@ public class OverlayService extends Service {
         droneSlider.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override public void onProgressChanged(SeekBar sb, int p, boolean u) {
                 droneScale = 1.0f + (p * 0.1f);
-                droneLabel.setText(String.format("Drone View  %.1fx", droneScale));
+                droneLabel.setText(String.format(Locale.US, "Drone View  %.1fx", droneScale));
+                sendDroneScale(droneScale);
             }
             @Override public void onStartTrackingTouch(SeekBar sb) {}
             @Override public void onStopTrackingTouch(SeekBar sb) {}
@@ -213,12 +218,16 @@ public class OverlayService extends Service {
                         return true;
                     case MotionEvent.ACTION_UP:
                         if (!moved) {
-                            int nextVis = (menuLayout.getVisibility() == View.VISIBLE) ? View.GONE : View.VISIBLE;
-                            menuLayout.setVisibility(nextVis);
-                            if (nextVis == View.VISIBLE) {
+                            if (menuAdded) {
+                                try { wm.removeView(menuLayout); } catch (Exception ignored) {}
+                                menuAdded = false;
+                            } else {
                                 menuParams.x = iconParams.x + 140;
                                 menuParams.y = iconParams.y;
-                                wm.updateViewLayout(menuLayout, menuParams);
+                                try {
+                                    wm.addView(menuLayout, menuParams);
+                                    menuAdded = true;
+                                } catch (Exception ignored) {}
                             }
                         }
                         return true;
@@ -228,7 +237,19 @@ public class OverlayService extends Service {
         });
 
         wm.addView(floatIconContainer, iconParams);
-        wm.addView(menuLayout, menuParams);
+    }
+
+    private void sendDroneScale(float scale) {
+        new Thread(() -> {
+            try {
+                OutputStream out = socketOut;
+                if (out != null) {
+                    String msg = String.format(Locale.US, "DRONE:%.2f\n", scale);
+                    out.write(msg.getBytes(StandardCharsets.UTF_8));
+                    out.flush();
+                }
+            } catch (Exception ignored) {}
+        }).start();
     }
 
     private Switch createSwitch(String label, boolean def, java.util.function.Consumer<Boolean> cb) {
@@ -251,6 +272,8 @@ public class OverlayService extends Service {
             while (running) {
                 try (Socket socket = new Socket("127.0.0.1", 45678);
                      BufferedReader reader = new BufferedReader(new InputStreamReader(socket.getInputStream()))) {
+                    socketOut = socket.getOutputStream();
+                    sendDroneScale(droneScale);
                     String line;
                     while (running && (line = reader.readLine()) != null) {
                         List<PlayerData> parsed = new ArrayList<>();
@@ -277,9 +300,12 @@ public class OverlayService extends Service {
                         espView.postInvalidate();
                     }
                 } catch (Exception ignored) {
+                    socketOut = null;
                     espView.players = Collections.emptyList();
                     espView.postInvalidate();
                     try { Thread.sleep(1000); } catch (InterruptedException ignored2) {}
+                } finally {
+                    socketOut = null;
                 }
             }
         }).start();
@@ -288,9 +314,12 @@ public class OverlayService extends Service {
     @Override
     public void onDestroy() {
         running = false;
-        if (espView != null) wm.removeView(espView);
-        if (floatIconContainer != null) wm.removeView(floatIconContainer);
-        if (menuLayout != null) wm.removeView(menuLayout);
+        if (espView != null) try { wm.removeView(espView); } catch (Exception ignored) {}
+        if (floatIconContainer != null) try { wm.removeView(floatIconContainer); } catch (Exception ignored) {}
+        if (menuAdded && menuLayout != null) {
+            try { wm.removeView(menuLayout); } catch (Exception ignored) {}
+            menuAdded = false;
+        }
         super.onDestroy();
     }
 
