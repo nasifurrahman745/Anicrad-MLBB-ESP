@@ -37,10 +37,10 @@ public class OverlayService extends Service {
     private LinearLayout menuLayout;
     private FrameLayout floatIconContainer;
 
-    public static boolean showLine = true;
-    public static boolean showBox = true;
-    public static boolean showInfo = true;
-    public static float droneScale = 1.0f;
+    public static volatile boolean showLine = true;
+    public static volatile boolean showBox = true;
+    public static volatile boolean showInfo = true;
+    public static volatile float droneScale = 1.0f;
 
     private volatile boolean running = true;
 
@@ -85,7 +85,7 @@ public class OverlayService extends Service {
     }
 
     private void setupFloatingMenu() {
-        // Circular Waguri Floating Icon with Subtle AMOLED Ring
+        // Circular Waguri Floating Icon
         floatIconContainer = new FrameLayout(this);
         floatIconContainer.setPadding(4, 4, 4, 4);
         GradientDrawable ringBg = new GradientDrawable();
@@ -112,17 +112,19 @@ public class OverlayService extends Service {
         WindowManager.LayoutParams iconParams = new WindowManager.LayoutParams(
                 122, 122,
                 WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE |
+                        WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
                 PixelFormat.TRANSLUCENT
         );
         iconParams.gravity = Gravity.TOP | Gravity.START;
         iconParams.x = 40;
         iconParams.y = 220;
 
-        // Pure AMOLED Black Menu Panel (Zero Watermark)
+        // Pure AMOLED Black Menu Panel
         menuLayout = new LinearLayout(this);
         menuLayout.setOrientation(LinearLayout.VERTICAL);
         menuLayout.setPadding(36, 30, 36, 30);
+        menuLayout.setClickable(true);
 
         GradientDrawable menuBg = new GradientDrawable();
         menuBg.setColor(Color.parseColor("#F2000000"));
@@ -131,11 +133,19 @@ public class OverlayService extends Service {
         menuLayout.setBackground(menuBg);
         menuLayout.setVisibility(View.GONE);
 
-        menuLayout.addView(createSwitch("ESP Line", true, v -> showLine = v));
-        menuLayout.addView(createSwitch("ESP Box", true, v -> showBox = v));
-        menuLayout.addView(createSwitch("HP & Name", true, v -> showInfo = v));
+        menuLayout.addView(createSwitch("ESP Line", true, v -> {
+            showLine = v;
+            if (espView != null) espView.postInvalidate();
+        }));
+        menuLayout.addView(createSwitch("ESP Box", true, v -> {
+            showBox = v;
+            if (espView != null) espView.postInvalidate();
+        }));
+        menuLayout.addView(createSwitch("HP & Name", true, v -> {
+            showInfo = v;
+            if (espView != null) espView.postInvalidate();
+        }));
 
-        // Hairline Divider
         View divider = new View(this);
         divider.setBackgroundColor(Color.parseColor("#1F1F1F"));
         LinearLayout.LayoutParams divParams = new LinearLayout.LayoutParams(
@@ -144,7 +154,6 @@ public class OverlayService extends Service {
         divParams.bottomMargin = 18;
         menuLayout.addView(divider, divParams);
 
-        // Drone View Slider
         TextView droneLabel = new TextView(this);
         droneLabel.setText("Drone View  1.0x");
         droneLabel.setTextColor(Color.parseColor("#CCCCCC"));
@@ -170,7 +179,8 @@ public class OverlayService extends Service {
         WindowManager.LayoutParams menuParams = new WindowManager.LayoutParams(
                 510, WindowManager.LayoutParams.WRAP_CONTENT,
                 WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE |
+                        WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
                 PixelFormat.TRANSLUCENT
         );
         menuParams.gravity = Gravity.TOP | Gravity.START;
@@ -185,23 +195,31 @@ public class OverlayService extends Service {
             public boolean onTouch(View v, MotionEvent e) {
                 switch (e.getAction()) {
                     case MotionEvent.ACTION_DOWN:
-                        initX = iconParams.x; initY = iconParams.y;
-                        touchX = e.getRawX(); touchY = e.getRawY();
+                        initX = iconParams.x;
+                        initY = iconParams.y;
+                        touchX = e.getRawX();
+                        touchY = e.getRawY();
                         moved = false;
                         return true;
                     case MotionEvent.ACTION_MOVE:
-                        int dx = (int)(e.getRawX() - touchX);
-                        int dy = (int)(e.getRawY() - touchY);
-                        if (Math.abs(dx) > 10 || Math.abs(dy) > 10) moved = true;
-                        iconParams.x = initX + dx;
-                        iconParams.y = initY + dy;
-                        wm.updateViewLayout(floatIconContainer, iconParams);
+                        int dx = (int) (e.getRawX() - touchX);
+                        int dy = (int) (e.getRawY() - touchY);
+                        if (Math.abs(dx) > 35 || Math.abs(dy) > 35) moved = true;
+                        if (moved) {
+                            iconParams.x = initX + dx;
+                            iconParams.y = initY + dy;
+                            wm.updateViewLayout(floatIconContainer, iconParams);
+                        }
                         return true;
                     case MotionEvent.ACTION_UP:
                         if (!moved) {
-                            menuLayout.setVisibility(
-                                    menuLayout.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE
-                            );
+                            int nextVis = (menuLayout.getVisibility() == View.VISIBLE) ? View.GONE : View.VISIBLE;
+                            menuLayout.setVisibility(nextVis);
+                            if (nextVis == View.VISIBLE) {
+                                menuParams.x = iconParams.x + 140;
+                                menuParams.y = iconParams.y;
+                                wm.updateViewLayout(menuLayout, menuParams);
+                            }
                         }
                         return true;
                 }
@@ -217,9 +235,11 @@ public class OverlayService extends Service {
         Switch sw = new Switch(this);
         sw.setText(label);
         sw.setTextColor(Color.WHITE);
-        sw.setTextSize(14);
+        sw.setTextSize(15);
         sw.setChecked(def);
-        sw.setPadding(0, 12, 0, 12);
+        sw.setClickable(true);
+        sw.setFocusable(false);
+        sw.setPadding(0, 16, 0, 16);
         sw.setThumbTintList(ColorStateList.valueOf(Color.WHITE));
         sw.setTrackTintList(ColorStateList.valueOf(Color.parseColor("#3A3A3A")));
         sw.setOnCheckedChangeListener((b, checked) -> cb.accept(checked));
@@ -286,27 +306,30 @@ public class OverlayService extends Service {
 
         public ESPCanvasView(Context ctx) {
             super(ctx);
-            linePaint.setStrokeWidth(2.6f);
+            linePaint.setColor(Color.WHITE);
+            linePaint.setStrokeWidth(4.5f);
 
+            boxPaint.setColor(Color.WHITE);
             boxPaint.setStyle(Paint.Style.STROKE);
-            boxPaint.setStrokeWidth(3.0f);
+            boxPaint.setStrokeWidth(4.0f);
 
             hpBgPaint.setColor(Color.parseColor("#B0000000"));
             hpBgPaint.setStyle(Paint.Style.FILL);
 
+            hpFillPaint.setColor(Color.WHITE);
             hpFillPaint.setStyle(Paint.Style.FILL);
 
             textPaint.setColor(Color.WHITE);
-            textPaint.setTextSize(26f);
+            textPaint.setTextSize(28f);
             textPaint.setTextAlign(Paint.Align.CENTER);
             textPaint.setFakeBoldText(true);
 
             textStrokePaint.setColor(Color.BLACK);
-            textStrokePaint.setTextSize(26f);
+            textStrokePaint.setTextSize(28f);
             textStrokePaint.setTextAlign(Paint.Align.CENTER);
             textStrokePaint.setFakeBoldText(true);
             textStrokePaint.setStyle(Paint.Style.STROKE);
-            textStrokePaint.setStrokeWidth(4f);
+            textStrokePaint.setStrokeWidth(4.5f);
         }
 
         @Override
@@ -317,7 +340,6 @@ public class OverlayService extends Service {
 
             float w = getWidth();
             float h = getHeight();
-            // daemon.cpp 2400x1080 রেফারেন্স থেকে আসল ডিসপ্লে সাইজে অটো স্কেল
             float scaleX = w / 2400.0f;
             float scaleY = h / 1080.0f;
 
@@ -328,16 +350,10 @@ public class OverlayService extends Service {
                 float sx = p.x * scaleX;
                 float sy = p.y * scaleY;
 
-                // স্ক্রিনের বাইরে খুব দূরে থাকলে স্কিপ
                 if (sx < -200 || sx > w + 200 || sy < -200 || sy > h + 200) continue;
 
-                // Camp 1 = Cyan/Green, Camp 2 = Red
-                int color = (p.camp == 1) ? Color.parseColor("#00E676") : Color.parseColor("#FF3B30");
-                linePaint.setColor(color);
-                boxPaint.setColor(color);
-
-                float boxW = 70f;
-                float boxH = 110f;
+                float boxW = 72f;
+                float boxH = 112f;
                 float left = sx - boxW / 2f;
                 float top = sy - boxH * 0.85f;
                 float right = sx + boxW / 2f;
@@ -352,14 +368,13 @@ public class OverlayService extends Service {
                 }
 
                 if (showInfo) {
-                    float barW = 86f;
+                    float barW = 88f;
                     float barH = 10f;
                     float barLeft = sx - barW / 2f;
-                    float barTop = top - 18f;
+                    float barTop = top - 20f;
                     float ratio = Math.max(0f, Math.min(1f, (float) p.hp / p.hpMax));
 
                     canvas.drawRect(barLeft - 1, barTop - 1, barLeft + barW + 1, barTop + barH + 1, hpBgPaint);
-                    hpFillPaint.setColor(ratio > 0.35f ? Color.parseColor("#00E676") : Color.parseColor("#FF3B30"));
                     canvas.drawRect(barLeft, barTop, barLeft + (barW * ratio), barTop + barH, hpFillPaint);
 
                     String label = p.name + " [" + p.hp + "]";
