@@ -10,8 +10,7 @@ import android.graphics.Outline;
 import android.graphics.Paint;
 import android.graphics.PixelFormat;
 import android.graphics.drawable.GradientDrawable;
-import android.net.LocalSocket;
-import android.net.LocalSocketAddress;
+import android.os.Build;
 import android.os.IBinder;
 import android.view.Gravity;
 import android.view.MotionEvent;
@@ -25,7 +24,12 @@ import android.widget.SeekBar;
 import android.widget.Switch;
 import android.widget.TextView;
 
-import java.io.InputStream;
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.net.Socket;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
 
 public class OverlayService extends Service {
     private WindowManager wm;
@@ -39,6 +43,15 @@ public class OverlayService extends Service {
     public static float droneScale = 1.0f;
 
     private volatile boolean running = true;
+
+    static class PlayerData {
+        String name;
+        int camp;
+        int hp;
+        int hpMax;
+        float x;
+        float y;
+    }
 
     @Override
     public IBinder onBind(Intent intent) { return null; }
@@ -60,9 +73,14 @@ public class OverlayService extends Service {
                 WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE |
                         WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE |
-                        WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                        WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN |
+                        WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
                 PixelFormat.TRANSLUCENT
         );
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            params.layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+        }
         wm.addView(espView, params);
     }
 
@@ -107,7 +125,7 @@ public class OverlayService extends Service {
         menuLayout.setPadding(36, 30, 36, 30);
 
         GradientDrawable menuBg = new GradientDrawable();
-        menuBg.setColor(Color.parseColor("#F2000000")); // Deep AMOLED Black
+        menuBg.setColor(Color.parseColor("#F2000000"));
         menuBg.setCornerRadius(28);
         menuBg.setStroke(2, Color.parseColor("#242424"));
         menuLayout.setBackground(menuBg);
@@ -210,17 +228,37 @@ public class OverlayService extends Service {
 
     private void startSocketReader() {
         new Thread(() -> {
-            byte[] buf = new byte[1024];
             while (running) {
-                try (LocalSocket socket = new LocalSocket()) {
-                    socket.connect(new LocalSocketAddress("anicrad_mlbb_esp", LocalSocketAddress.Namespace.ABSTRACT));
-                    InputStream in = socket.getInputStream();
-                    while (running) {
-                        int read = in.read(buf);
-                        if (read <= 0) break;
+                try (Socket socket = new Socket("127.0.0.1", 45678);
+                     BufferedReader reader = new BufferedReader(new InputStreamReader(socket.getInputStream()))) {
+                    String line;
+                    while (running && (line = reader.readLine()) != null) {
+                        List<PlayerData> parsed = new ArrayList<>();
+                        if (!line.isEmpty()) {
+                            String[] entries = line.split(";");
+                            for (String entry : entries) {
+                                if (entry.isEmpty()) continue;
+                                String[] parts = entry.split(",");
+                                if (parts.length >= 6) {
+                                    try {
+                                        PlayerData p = new PlayerData();
+                                        p.name = parts[0];
+                                        p.camp = Integer.parseInt(parts[1]);
+                                        p.hp = Integer.parseInt(parts[2]);
+                                        p.hpMax = Math.max(1, Integer.parseInt(parts[3]));
+                                        p.x = Float.parseFloat(parts[4]);
+                                        p.y = Float.parseFloat(parts[5]);
+                                        parsed.add(p);
+                                    } catch (NumberFormatException ignored) {}
+                                }
+                            }
+                        }
+                        espView.players = parsed;
                         espView.postInvalidate();
                     }
                 } catch (Exception ignored) {
+                    espView.players = Collections.emptyList();
+                    espView.postInvalidate();
                     try { Thread.sleep(1000); } catch (InterruptedException ignored2) {}
                 }
             }
@@ -237,26 +275,99 @@ public class OverlayService extends Service {
     }
 
     static class ESPCanvasView extends View {
+        volatile List<PlayerData> players = Collections.emptyList();
+
         Paint linePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         Paint boxPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        Paint hpBgPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        Paint hpFillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        Paint textStrokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
 
         public ESPCanvasView(Context ctx) {
             super(ctx);
-            linePaint.setColor(Color.WHITE);
-            linePaint.setStrokeWidth(2.8f);
+            linePaint.setStrokeWidth(2.6f);
 
-            boxPaint.setColor(Color.parseColor("#00E676"));
             boxPaint.setStyle(Paint.Style.STROKE);
-            boxPaint.setStrokeWidth(2.8f);
+            boxPaint.setStrokeWidth(3.0f);
+
+            hpBgPaint.setColor(Color.parseColor("#B0000000"));
+            hpBgPaint.setStyle(Paint.Style.FILL);
+
+            hpFillPaint.setStyle(Paint.Style.FILL);
 
             textPaint.setColor(Color.WHITE);
             textPaint.setTextSize(26f);
+            textPaint.setTextAlign(Paint.Align.CENTER);
+            textPaint.setFakeBoldText(true);
+
+            textStrokePaint.setColor(Color.BLACK);
+            textStrokePaint.setTextSize(26f);
+            textStrokePaint.setTextAlign(Paint.Align.CENTER);
+            textStrokePaint.setFakeBoldText(true);
+            textStrokePaint.setStyle(Paint.Style.STROKE);
+            textStrokePaint.setStrokeWidth(4f);
         }
 
         @Override
         protected void onDraw(Canvas canvas) {
             super.onDraw(canvas);
+            List<PlayerData> list = players;
+            if (list == null || list.isEmpty()) return;
+
+            float w = getWidth();
+            float h = getHeight();
+            // daemon.cpp 2400x1080 রেফারেন্স থেকে আসল ডিসপ্লে সাইজে অটো স্কেল
+            float scaleX = w / 2400.0f;
+            float scaleY = h / 1080.0f;
+
+            float startX = w * 0.5f;
+            float startY = 0f;
+
+            for (PlayerData p : list) {
+                float sx = p.x * scaleX;
+                float sy = p.y * scaleY;
+
+                // স্ক্রিনের বাইরে খুব দূরে থাকলে স্কিপ
+                if (sx < -200 || sx > w + 200 || sy < -200 || sy > h + 200) continue;
+
+                // Camp 1 = Cyan/Green, Camp 2 = Red
+                int color = (p.camp == 1) ? Color.parseColor("#00E676") : Color.parseColor("#FF3B30");
+                linePaint.setColor(color);
+                boxPaint.setColor(color);
+
+                float boxW = 70f;
+                float boxH = 110f;
+                float left = sx - boxW / 2f;
+                float top = sy - boxH * 0.85f;
+                float right = sx + boxW / 2f;
+                float bottom = sy + boxH * 0.15f;
+
+                if (showLine) {
+                    canvas.drawLine(startX, startY, sx, top, linePaint);
+                }
+
+                if (showBox) {
+                    canvas.drawRect(left, top, right, bottom, boxPaint);
+                }
+
+                if (showInfo) {
+                    float barW = 86f;
+                    float barH = 10f;
+                    float barLeft = sx - barW / 2f;
+                    float barTop = top - 18f;
+                    float ratio = Math.max(0f, Math.min(1f, (float) p.hp / p.hpMax));
+
+                    canvas.drawRect(barLeft - 1, barTop - 1, barLeft + barW + 1, barTop + barH + 1, hpBgPaint);
+                    hpFillPaint.setColor(ratio > 0.35f ? Color.parseColor("#00E676") : Color.parseColor("#FF3B30"));
+                    canvas.drawRect(barLeft, barTop, barLeft + (barW * ratio), barTop + barH, hpFillPaint);
+
+                    String label = p.name + " [" + p.hp + "]";
+                    float textY = barTop - 8f;
+                    canvas.drawText(label, sx, textY, textStrokePaint);
+                    canvas.drawText(label, sx, textY, textPaint);
+                }
+            }
         }
     }
 }
